@@ -196,4 +196,95 @@ public class SlidingWindowRateLimiterTests
             Assert.Equal(requestsPerClient - maxRequestsPerClient, group.Count(r => !r.Allowed));
         }
     }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    public void RemoveInactiveClients_InvalidIdleTime_ThrowsArgumentOutOfRangeException(long ticks)
+    {
+        var limiter = new SlidingWindowRateLimiter(5, TimeSpan.FromMinutes(1));
+
+        var ex = Assert.Throws<ArgumentOutOfRangeException>(() =>
+            limiter.RemoveInactiveClients(TimeSpan.FromTicks(ticks)));
+
+        Assert.Equal("idleTime", ex.ParamName);
+    }
+
+    [Fact]
+    public void RemoveInactiveClients_InactiveClient_RemovesBucket()
+    {
+        var timeProvider = new TestTimeProvider();
+        var limiter = new SlidingWindowRateLimiter(maxRequests: 2, window: TimeSpan.FromSeconds(10), timeProvider);
+
+        limiter.Allow("client-1");
+
+        // Advance time past idle threshold
+        timeProvider.Advance(TimeSpan.FromMinutes(5));
+
+        int removed = limiter.RemoveInactiveClients(TimeSpan.FromMinutes(2));
+        Assert.Equal(1, removed);
+
+        // Next cleanup finds 0 inactive clients
+        int secondCleanup = limiter.RemoveInactiveClients(TimeSpan.FromMinutes(2));
+        Assert.Equal(0, secondCleanup);
+    }
+
+    [Fact]
+    public void RemoveInactiveClients_ActiveClient_RetainsBucket()
+    {
+        var timeProvider = new TestTimeProvider();
+        var limiter = new SlidingWindowRateLimiter(maxRequests: 2, window: TimeSpan.FromSeconds(10), timeProvider);
+
+        limiter.Allow("client-1");
+
+        // Advance time within the idle threshold
+        timeProvider.Advance(TimeSpan.FromMinutes(1));
+
+        int removed = limiter.RemoveInactiveClients(TimeSpan.FromMinutes(5));
+        Assert.Equal(0, removed);
+    }
+
+    [Fact]
+    public void RemoveInactiveClients_MultipleClients_RemovesOnlyInactiveOnes()
+    {
+        var timeProvider = new TestTimeProvider();
+        var limiter = new SlidingWindowRateLimiter(maxRequests: 5, window: TimeSpan.FromSeconds(10), timeProvider);
+
+        // t = 0m: Requests for c1 and c2
+        limiter.Allow("client-1");
+        limiter.Allow("client-2");
+
+        // t = 4m: Request for c3
+        timeProvider.Advance(TimeSpan.FromMinutes(4));
+        limiter.Allow("client-3");
+
+        // t = 5m: Cleanup with 3-minute idle threshold
+        // client-1 (5m idle) and client-2 (5m idle) are removed; client-3 (1m idle) is retained
+        timeProvider.Advance(TimeSpan.FromMinutes(1));
+        int removed = limiter.RemoveInactiveClients(TimeSpan.FromMinutes(3));
+
+        Assert.Equal(2, removed);
+    }
+
+    [Fact]
+    public void RemoveInactiveClients_DoesNotAffectRateLimitingBehavior()
+    {
+        var timeProvider = new TestTimeProvider();
+        var limiter = new SlidingWindowRateLimiter(maxRequests: 2, window: TimeSpan.FromSeconds(10), timeProvider);
+
+        // Use up quota
+        Assert.True(limiter.Allow("client-1"));
+        Assert.True(limiter.Allow("client-1"));
+        Assert.False(limiter.Allow("client-1"));
+
+        // Advance time and remove inactive client
+        timeProvider.Advance(TimeSpan.FromMinutes(5));
+        int removed = limiter.RemoveInactiveClients(TimeSpan.FromMinutes(1));
+        Assert.Equal(1, removed);
+
+        // Client makes requests again; should behave normally with full quota
+        Assert.True(limiter.Allow("client-1"));
+        Assert.True(limiter.Allow("client-1"));
+        Assert.False(limiter.Allow("client-1"));
+    }
 }

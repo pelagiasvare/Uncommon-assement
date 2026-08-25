@@ -32,15 +32,40 @@ public sealed class SlidingWindowRateLimiter : IRateLimiter
         return bucket.Allow(now, _maxRequests, _window);
     }
 
+    /// <summary>
+    /// Removes client buckets that have had no request activity for longer than the specified idle time.
+    /// </summary>
+    /// <param name="idleTime">The maximum duration of inactivity before a client bucket is removed.</param>
+    /// <returns>The number of inactive client buckets removed.</returns>
+    public int RemoveInactiveClients(TimeSpan idleTime)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(idleTime, TimeSpan.Zero, nameof(idleTime));
+
+        DateTimeOffset now = _timeProvider.GetUtcNow();
+        int removedCount = 0;
+
+        foreach (var (key, bucket) in _clients)
+        {
+            if (bucket.TryRemoveIfInactive(now, idleTime, key, _clients))
+            {
+                removedCount++;
+            }
+        }
+
+        return removedCount;
+    }
+
     private sealed class ClientBucket
     {
         private readonly Lock _lock = new();
         private readonly Queue<DateTimeOffset> _timestamps = new();
+        private DateTimeOffset _lastActivity;
 
         public bool Allow(DateTimeOffset now, int maxRequests, TimeSpan window)
         {
             lock (_lock)
             {
+                _lastActivity = now;
                 DateTimeOffset cutoff = now - window;
 
                 // Evict timestamps at or older than the sliding window cutoff
@@ -53,6 +78,19 @@ public sealed class SlidingWindowRateLimiter : IRateLimiter
                 {
                     _timestamps.Enqueue(now);
                     return true;
+                }
+
+                return false;
+            }
+        }
+
+        public bool TryRemoveIfInactive(DateTimeOffset now, TimeSpan idleTime, string key, ConcurrentDictionary<string, ClientBucket> clients)
+        {
+            lock (_lock)
+            {
+                if (now - _lastActivity > idleTime)
+                {
+                    return clients.TryRemove(KeyValuePair.Create(key, this));
                 }
 
                 return false;
